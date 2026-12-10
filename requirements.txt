@@ -1,2 +1,4 @@
 playwright
+beautifulsoup4
+requests
 google-play-scraper
