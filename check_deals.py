@@ -2,15 +2,17 @@
 import re
 import time
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import requests
 from bs4 import BeautifulSoup
 from playwright.sync_api import sync_playwright
 from google_play_scraper import app as gp_app
 
 GIST_RAW_URL = "https://gist.githubusercontent.com/cymastan/000562bade2581e3c4de33bc9902d9a8/raw/deals.json"
-MAX_DEALS = 100
+MAX_FREE_DEALS = 100   # 限免最多保留前 100 筆
+MAX_SALE_DEALS = 100   # 特價最多保留前 100 筆
 DEFAULT_USD_TO_TWD = 33.0
-MAX_BUNDLE_PAGES = 15  # 每次最多展開幾個開發者合輯子頁面，避免執行過久
+MAX_DETAIL_PAGES = 160 # 最多深入解析幾個站內詳情/合輯子頁面
 
 
 def get_usd_to_twd_rate() -> float:
@@ -52,7 +54,11 @@ def format_to_twd(raw_val, currency: str = "TWD", usd_rate: float = DEFAULT_USD_
     if amount == 0:
         return "NT$0"
 
-    is_twd = ("NT$" in upper_s) or ("TWD" in upper_s) or (currency.upper() == "TWD" and "US$" not in upper_s and "$" not in upper_s)
+    is_twd = (
+        ("NT$" in upper_s)
+        or ("TWD" in upper_s)
+        or (currency.upper() == "TWD" and "US$" not in upper_s and "$" not in upper_s)
+    )
     if not is_twd:
         amount = amount * usd_rate
 
@@ -104,9 +110,8 @@ def verify_and_enrich_from_play(
 
         still_deal = is_free or on_sale or (price_val == 0)
 
-        # 如果是舊資料複查，必須確認 Play 商店仍顯示免費或特價才保留
+        # 舊資料複查時，必須確認 Play 商店仍顯示免費或特價才保留
         if not is_new_scrape and not still_deal:
-            print(f"  [舊資料已恢復原價/剔除] {info.get('title', pkg_id)}")
             return None
 
         base = dict(fallback_item) if fallback_item else {}
@@ -117,14 +122,12 @@ def verify_and_enrich_from_play(
         score = info.get("score")
         base["rating"] = round(float(score), 1) if score else float(base.get("rating", 0.0))
 
-        # 判斷是否免費
         final_is_free = bool(is_free or price_val == 0 or base.get("is_free", False))
         base["is_free"] = final_is_free
 
         if final_is_free:
             base["price"] = "NT$0"
         else:
-            # 台灣 Play 商店有價格就用台灣台幣價，否則沿用 AppSales 換算的台幣價
             if price_val and float(price_val) > 0:
                 base["price"] = format_to_twd(price_val, currency=currency, usd_rate=usd_rate)
             elif not base.get("price"):
@@ -144,27 +147,87 @@ def verify_and_enrich_from_play(
         base["url"] = f"https://play.google.com/store/apps/details?id={pkg_id}"
         base["source"] = base.get("source", "Google Play 限免特價")
         return base
-    except Exception as e:
-        print(f"  [查詢台灣 Play 失敗] {pkg_id}: {e}")
-        # 若為新抓到的資料，即使台灣商店查不到仍保留 AppSales 原始資訊
+    except Exception:
         if is_new_scrape and fallback_item:
             fallback_item["developer"] = fallback_item.get("developer") or "未知開發者"
             return fallback_item
         return None
 
 
-def scroll_to_load_more(page, scroll_times: int = 6):
-    """模擬向下捲動，觸發 AppSales 載入更多歷史特價"""
-    for _ in range(scroll_times):
-        page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
-        page.wait_for_timeout(1500)
+def parse_listing_soup(
+    soup: BeautifulSoup,
+    source_label: str,
+    default_free: bool,
+    usd_rate: float,
+    seen_pkgs: set,
+    scraped: list,
+    internal_links: list,
+    seen_internal_urls: set
+):
+    """解析列表頁面的直接 Play 連結與站內詳情/合輯連結"""
+    # 1. 直接連向 Google Play 的項目
+    for card in soup.select(".sale-list-item, .app-card, a[href*='play.google.com/store/apps/details']"):
+        link_el = card if card.name == "a" else card.select_one("a[href*='play.google.com/store/apps/details']")
+        if not link_el:
+            continue
+        pkg_id = extract_package_id(link_el.get("href", ""))
+        if not pkg_id or pkg_id in seen_pkgs:
+            continue
+        seen_pkgs.add(pkg_id)
+
+        title_el = card.select_one(".app-name, .title, h3, h4")
+        title = title_el.get_text(strip=True) if title_el else pkg_id
+
+        img_el = card.select_one("img")
+        icon_url = (img_el.get("data-src") or img_el.get("src") or "") if img_el else ""
+
+        price_el = card.select_one(".price-new, .sale-price, .price")
+        raw_price = price_el.get_text(strip=True) if price_el else ("NT$0" if default_free else "特價中")
+        twd_price = "NT$0" if default_free else format_to_twd(raw_price, currency="USD", usd_rate=usd_rate)
+
+        old_el = card.select_one(".price-old, .old-price, del")
+        raw_old = old_el.get_text(strip=True) if old_el else ""
+        twd_old = format_to_twd(raw_old, currency="USD", usd_rate=usd_rate) if raw_old else ""
+
+        scraped.append({
+            "package_id": pkg_id,
+            "title": title,
+            "developer": "",
+            "category": "應用程式",
+            "rating": 0.0,
+            "price": twd_price,
+            "original_price": twd_old,
+            "is_free": default_free,
+            "source": source_label,
+            "icon": icon_url,
+            "url": f"https://play.google.com/store/apps/details?id={pkg_id}",
+        })
+
+    # 2. 收集站內單品頁（/sales/）與開發者合輯頁（/collection/、/developer/）
+    for a_tag in soup.select("a[href]"):
+        href = a_tag.get("href", "")
+        if any(k in href for k in ["/sales/", "/collection/", "/developer/"]):
+            full_url = urllib.parse.urljoin("https://www.app-sales.net", href).split("#")[0]
+            if full_url not in seen_internal_urls:
+                seen_internal_urls.add(full_url)
+                is_bundle = ("/collection/" in href) or ("/developer/" in href)
+                lbl = f"{source_label} (合輯)" if is_bundle else source_label
+                internal_links.append((full_url, lbl, default_free))
 
 
 def scrape_new_appsales_deals(usd_rate: float) -> list:
-    """使用 Playwright 抓取最新 AppSales 限免與特價清單（含自動捲動與開發者合輯展開）"""
+    """跨分頁抓取 AppSales 限免（前 100+）與特價（前 100+）清單"""
     scraped = []
     seen_pkgs = set()
-    bundle_links = []  # 儲存 (合輯網址, 來源標籤, 是否限免)
+    internal_links = []
+    seen_internal_urls = set()
+
+    # 分別抓取多頁限免與多頁特價
+    targets = [
+        ("https://www.app-sales.net/nowfree/", "AppSales 限時免費", True, 6),
+        ("https://www.app-sales.net/activesales/", "AppSales 限時特價", False, 8),
+        ("https://www.app-sales.net/highlights/", "AppSales 精選特價", False, 3),
+    ]
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
@@ -174,78 +237,66 @@ def scrape_new_appsales_deals(usd_rate: float) -> list:
         )
         page = context.new_page()
 
-        urls = [
-            ("https://www.app-sales.net/nowfree/", "AppSales 限時免費", True),
-            ("https://www.app-sales.net/activesales/", "AppSales 限時特價", False),
-        ]
+        for base_url, source_label, default_free, max_pages in targets:
+            for page_num in range(1, max_pages + 1):
+                # 檢查該分類是否已累積足夠候選數量（保留緩衝以防部分下架）
+                free_so_far = sum(1 for x in scraped if x["is_free"])
+                sale_so_far = sum(1 for x in scraped if not x["is_free"])
+                if default_free and free_so_far >= MAX_FREE_DEALS + 25:
+                    break
+                if not default_free and sale_so_far >= MAX_SALE_DEALS + 35:
+                    break
 
-        for target_url, source_label, default_free in urls:
+                page_url = base_url if page_num == 1 else f"{base_url}?page={page_num}"
+                try:
+                    print(f"正在抓取分頁：{page_url}")
+                    page.goto(page_url, wait_until="domcontentloaded", timeout=35000)
+                    page.wait_for_timeout(1800)
+                    before_count = len(seen_pkgs) + len(seen_internal_urls)
+                    soup = BeautifulSoup(page.content(), "html.parser")
+                    parse_listing_soup(
+                        soup,
+                        source_label,
+                        default_free,
+                        usd_rate,
+                        seen_pkgs,
+                        scraped,
+                        internal_links,
+                        seen_internal_urls
+                    )
+                    after_count = len(seen_pkgs) + len(seen_internal_urls)
+                    # 若這一頁完全沒有新項目，代表已到底部
+                    if after_count == before_count:
+                        print(f"  {page_url} 無更多新項目，提前結束此分類翻頁")
+                        break
+                except Exception as e:
+                    print(f"抓取 {page_url} 發生錯誤：{e}")
+                    break
+
+        # 深入解析站內詳情頁與開發者合輯頁，補齊包名
+        print(f"共收集到 {len(internal_links)} 個站內詳情/合輯連結，準備展開前 {min(len(internal_links), MAX_DETAIL_PAGES)} 個...")
+        for detail_url, detail_source, default_free in internal_links[:MAX_DETAIL_PAGES]:
+            free_so_far = sum(1 for x in scraped if x["is_free"])
+            sale_so_far = sum(1 for x in scraped if not x["is_free"])
+            if default_free and free_so_far >= MAX_FREE_DEALS + 25:
+                continue
+            if not default_free and sale_so_far >= MAX_SALE_DEALS + 35:
+                continue
+
             try:
-                print(f"正在載入 {target_url} 並自動向下捲動載入更多...")
-                page.goto(target_url, wait_until="networkidle", timeout=45000)
-                page.wait_for_timeout(2000)
-                scroll_to_load_more(page, scroll_times=6)
+                page.goto(detail_url, wait_until="domcontentloaded", timeout=25000)
+                page.wait_for_timeout(1000)
+                d_soup = BeautifulSoup(page.content(), "html.parser")
 
-                soup = BeautifulSoup(page.content(), "html.parser")
+                price_el = d_soup.select_one(".price-new, .sale-price, .price")
+                raw_price = price_el.get_text(strip=True) if price_el else ("NT$0" if default_free else "特價中")
+                twd_price = "NT$0" if default_free else format_to_twd(raw_price, currency="USD", usd_rate=usd_rate)
 
-                # 1. 抓取直接連向 Google Play 的卡片
-                for card in soup.select(".sale-list-item, .app-card, a[href*='play.google.com/store/apps/details']"):
-                    link_el = card if card.name == "a" else card.select_one("a[href*='play.google.com/store/apps/details']")
-                    if not link_el:
-                        continue
-                    play_url = link_el.get("href", "")
-                    pkg_id = extract_package_id(play_url)
-                    if not pkg_id or pkg_id in seen_pkgs:
-                        continue
-                    seen_pkgs.add(pkg_id)
+                old_el = d_soup.select_one(".price-old, .old-price, del")
+                raw_old = old_el.get_text(strip=True) if old_el else ""
+                twd_old = format_to_twd(raw_old, currency="USD", usd_rate=usd_rate) if raw_old else ""
 
-                    title_el = card.select_one(".app-name, .title, h3, h4")
-                    title = title_el.get_text(strip=True) if title_el else pkg_id
-
-                    img_el = card.select_one("img")
-                    icon_url = (img_el.get("data-src") or img_el.get("src") or "") if img_el else ""
-
-                    price_el = card.select_one(".price-new, .sale-price, .price")
-                    raw_price = price_el.get_text(strip=True) if price_el else ("NT$0" if default_free else "特價中")
-                    twd_price = "NT$0" if default_free else format_to_twd(raw_price, currency="USD", usd_rate=usd_rate)
-
-                    old_el = card.select_one(".price-old, .old-price, del")
-                    raw_old = old_el.get_text(strip=True) if old_el else ""
-                    twd_old = format_to_twd(raw_old, currency="USD", usd_rate=usd_rate) if raw_old else ""
-
-                    scraped.append({
-                        "package_id": pkg_id,
-                        "title": title,
-                        "developer": "",
-                        "category": "應用程式",
-                        "rating": 0.0,
-                        "price": twd_price,
-                        "original_price": twd_old,
-                        "is_free": default_free,
-                        "source": source_label,
-                        "icon": icon_url,
-                        "url": f"https://play.google.com/store/apps/details?id={pkg_id}",
-                    })
-
-                # 2. 收集站內「開發者合輯」子頁面連結（如 /collection/ 或 /developer/）
-                for a_tag in soup.select("a[href]"):
-                    href = a_tag.get("href", "")
-                    if any(k in href for k in ["/collection/", "/developer/", "/sale/"]):
-                        full_bundle_url = urllib.parse.urljoin("https://www.app-sales.net", href)
-                        if full_bundle_url not in [b[0] for b in bundle_links]:
-                            bundle_links.append((full_bundle_url, f"{source_label} (合輯)", default_free))
-
-            except Exception as e:
-                print(f"抓取 {target_url} 發生錯誤：{e}")
-
-        # 3. 逐一進入開發者合輯子頁面抓出裡面的所有 APP
-        print(f"偵測到 {len(bundle_links)} 個開發者合輯連結，準備展開前 {min(len(bundle_links), MAX_BUNDLE_PAGES)} 個...")
-        for bundle_url, bundle_source, default_free in bundle_links[:MAX_BUNDLE_PAGES]:
-            try:
-                page.goto(bundle_url, wait_until="domcontentloaded", timeout=30000)
-                page.wait_for_timeout(1500)
-                b_soup = BeautifulSoup(page.content(), "html.parser")
-                for link_el in b_soup.select("a[href*='play.google.com/store/apps/details']"):
+                for link_el in d_soup.select("a[href*='play.google.com/store/apps/details']"):
                     pkg_id = extract_package_id(link_el.get("href", ""))
                     if not pkg_id or pkg_id in seen_pkgs:
                         continue
@@ -256,68 +307,103 @@ def scrape_new_appsales_deals(usd_rate: float) -> list:
                         "developer": "",
                         "category": "應用程式",
                         "rating": 0.0,
-                        "price": "NT$0" if default_free else "特價中",
-                        "original_price": "",
+                        "price": twd_price,
+                        "original_price": twd_old,
                         "is_free": default_free,
-                        "source": bundle_source,
+                        "source": detail_source,
                         "icon": "",
                         "url": f"https://play.google.com/store/apps/details?id={pkg_id}",
                     })
             except Exception as e:
-                print(f"展開合輯 {bundle_url} 失敗：{e}")
+                print(f"展開 {detail_url} 失敗：{e}")
 
         browser.close()
     return scraped
+
+
+def enrich_batch_parallel(items: list, usd_rate: float, is_new_scrape: bool) -> list:
+    """使用多執行緒平行向台灣 Play 商店查詢資料，大幅縮短執行時間"""
+    if not items:
+        return []
+    results = [None] * len(items)
+    with ThreadPoolExecutor(max_workers=5) as executor:
+        future_to_idx = {
+            executor.submit(
+                verify_and_enrich_from_play,
+                item.get("package_id") or extract_package_id(item.get("url", "")),
+                usd_rate,
+                item,
+                is_new_scrape
+            ): idx
+            for idx, item in enumerate(items)
+        }
+        for future in as_completed(future_to_idx):
+            idx = future_to_idx[future]
+            try:
+                results[idx] = future.result()
+            except Exception:
+                results[idx] = None
+    return [r for r in results if r is not None]
 
 
 def main():
     usd_rate = get_usd_to_twd_rate()
     old_deals = fetch_existing_deals()
     raw_new_deals = scrape_new_appsales_deals(usd_rate)
-    print(f"本次完整掃描抓到新清單：{len(raw_new_deals)} 筆")
+    print(f"本次跨頁掃描共抓到新候選：{len(raw_new_deals)} 筆")
 
-    merged_by_pkg = {}
-
-    # 1. 處理新抓到的清單，補齊台灣 Play 商店台幣價格與開發者
+    # 去重候選項目
+    unique_new_items = []
+    seen_new_pkgs = set()
     for item in raw_new_deals:
-        if len(merged_by_pkg) >= MAX_DEALS:
-            break
         pkg_id = item.get("package_id") or extract_package_id(item.get("url", ""))
-        if not pkg_id or pkg_id in merged_by_pkg:
+        if pkg_id and pkg_id not in seen_new_pkgs:
+            seen_new_pkgs.add(pkg_id)
+            unique_new_items.append(item)
+
+    # 1. 平行向台灣 Google Play 補齊最新價格與開發者
+    print("正在向台灣 Google Play 查詢台幣價格與開發者資訊...")
+    enriched_new = enrich_batch_parallel(unique_new_items, usd_rate=usd_rate, is_new_scrape=True)
+
+    free_list = []
+    sale_list = []
+    added_pkgs = set()
+
+    for deal in enriched_new:
+        pkg_id = deal["package_id"]
+        if pkg_id in added_pkgs:
             continue
-        enriched = verify_and_enrich_from_play(
-            pkg_id,
-            usd_rate=usd_rate,
-            fallback_item=item,
-            is_new_scrape=True
-        )
-        if enriched:
-            merged_by_pkg[pkg_id] = enriched
-        time.sleep(0.25)
+        if deal["is_free"]:
+            if len(free_list) < MAX_FREE_DEALS:
+                free_list.append(deal)
+                added_pkgs.add(pkg_id)
+        else:
+            if len(sale_list) < MAX_SALE_DEALS:
+                sale_list.append(deal)
+                added_pkgs.add(pkg_id)
 
-    # 2. 複查舊清單中是否仍在特價（補滿至 100 筆上限）
-    print("開始複查舊清單中是否還有正在特價的 APP...")
-    for old_item in old_deals:
-        if len(merged_by_pkg) >= MAX_DEALS:
-            break
-        pkg_id = old_item.get("package_id") or extract_package_id(old_item.get("url", ""))
-        if not pkg_id or pkg_id in merged_by_pkg:
-            continue
+    # 2. 若限免或特價尚未滿 100 筆，從舊清單複查仍在特價的項目補滿
+    if len(free_list) < MAX_FREE_DEALS or len(sale_list) < MAX_SALE_DEALS:
+        old_candidates = [
+            o for o in old_deals
+            if (o.get("package_id") or extract_package_id(o.get("url", ""))) not in added_pkgs
+        ]
+        if old_candidates:
+            print(f"正在複查舊清單（共 {len(old_candidates)} 筆）以補齊限免/特價名額...")
+            verified_old = enrich_batch_parallel(old_candidates, usd_rate=usd_rate, is_new_scrape=False)
+            for deal in verified_old:
+                pkg_id = deal["package_id"]
+                if pkg_id in added_pkgs:
+                    continue
+                if deal["is_free"] and len(free_list) < MAX_FREE_DEALS:
+                    free_list.append(deal)
+                    added_pkgs.add(pkg_id)
+                elif not deal["is_free"] and len(sale_list) < MAX_SALE_DEALS:
+                    sale_list.append(deal)
+                    added_pkgs.add(pkg_id)
 
-        verified = verify_and_enrich_from_play(
-            pkg_id,
-            usd_rate=usd_rate,
-            fallback_item=old_item,
-            is_new_scrape=False
-        )
-        if verified:
-            print(f"  [仍在特價/保留] {verified['title']} ({verified['price']})")
-            merged_by_pkg[pkg_id] = verified
-        time.sleep(0.25)
-
-    # 3. 限制總數量最多 100 筆
-    final_deals = list(merged_by_pkg.values())[:MAX_DEALS]
-    print(f"最終輸出總筆數：{len(final_deals)} 筆（上限 {MAX_DEALS} 筆）")
+    final_deals = free_list + sale_list
+    print(f"最終輸出：限免 {len(free_list)} 筆 ＋ 特價 {len(sale_list)} 筆 ＝ 總計 {len(final_deals)} 筆")
 
     with open("deals.json", "w", encoding="utf-8") as f:
         json.dump(final_deals, f, ensure_ascii=False, indent=2)
