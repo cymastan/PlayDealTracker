@@ -9,6 +9,51 @@ from google_play_scraper import app as gp_app
 
 GIST_RAW_URL = "https://gist.githubusercontent.com/cymastan/000562bade2581e3c4de33bc9902d9a8/raw/deals.json"
 MAX_DEALS = 100
+DEFAULT_USD_TO_TWD = 33.0
+
+
+def get_usd_to_twd_rate() -> float:
+    """取得最新美元兌台幣匯率（用於備援美元價格換算）"""
+    try:
+        resp = requests.get("https://open.er-api.com/v6/latest/USD", timeout=10)
+        if resp.status_code == 200:
+            rate = resp.json().get("rates", {}).get("TWD")
+            if rate and float(rate) > 0:
+                print(f"取得即時匯率：1 USD = {rate} TWD")
+                return float(rate)
+    except Exception as e:
+        print(f"取得即時匯率失敗，使用預設匯率 {DEFAULT_USD_TO_TWD}：{e}")
+    return DEFAULT_USD_TO_TWD
+
+
+def format_to_twd(raw_val, currency: str = "TWD", usd_rate: float = DEFAULT_USD_TO_TWD) -> str:
+    """將價格統一格式化為台幣整數（NT$XX）"""
+    if raw_val is None:
+        return ""
+    s = str(raw_val).strip()
+    if not s:
+        return ""
+
+    upper_s = s.upper()
+    if any(k in upper_s for k in ["FREE", "免費", "限免"]):
+        return "NT$0"
+
+    # 解析數字
+    num_match = re.search(r"(\d+(?:,\d{3})*(?:\.\d+)?)", s)
+    if not num_match:
+        return s
+
+    amount = float(num_match.group(1).replace(",", ""))
+    if amount == 0:
+        return "NT$0"
+
+    # 判斷是否為美元（未標註 NT$ 且幣別為 USD 或含小數點如 0.99）
+    is_twd = ("NT$" in upper_s) or ("TWD" in upper_s) or (currency.upper() == "TWD" and "US$" not in upper_s)
+    if not is_twd:
+        amount = amount * usd_rate
+
+    twd_int = int(round(amount))
+    return f"NT${twd_int:,}"
 
 
 def extract_package_id(url: str) -> str:
@@ -36,8 +81,8 @@ def fetch_existing_deals() -> list:
     return []
 
 
-def verify_and_enrich_from_play(pkg_id: str, fallback_item: dict = None) -> dict | None:
-    """向 Google Play 查詢最新價格、開發者與評分，確認是否仍在限免或特價中"""
+def verify_and_enrich_from_play(pkg_id: str, usd_rate: float, fallback_item: dict = None) -> dict | None:
+    """向台灣 Google Play 查詢最新台幣價格、開發者與評分"""
     if not pkg_id:
         return None
     try:
@@ -45,10 +90,9 @@ def verify_and_enrich_from_play(pkg_id: str, fallback_item: dict = None) -> dict
         is_free = bool(info.get("free", False))
         on_sale = bool(info.get("sale", False))
         price_val = info.get("price", 0)
+        currency = info.get("currency") or "TWD"
         original_price = info.get("originalPrice") or ""
-        price_text = info.get("priceText") or ("$0" if is_free or price_val == 0 else f"${price_val}")
 
-        # 判斷是否仍在限免或特價中（若為舊資料複查，必須確認仍在限免或特價才保留）
         still_deal = is_free or on_sale or (price_val == 0)
         if not still_deal:
             print(f"  [已恢復原價/剔除] {info.get('title', pkg_id)}")
@@ -61,8 +105,14 @@ def verify_and_enrich_from_play(pkg_id: str, fallback_item: dict = None) -> dict
         score = info.get("score")
         base["rating"] = round(float(score), 1) if score else float(base.get("rating", 0.0))
         base["is_free"] = bool(is_free or price_val == 0)
-        base["price"] = "$0" if base["is_free"] else str(price_text)
-        base["original_price"] = str(original_price) if original_price else base.get("original_price", "")
+
+        if base["is_free"]:
+            base["price"] = "NT$0"
+        else:
+            base["price"] = format_to_twd(price_val, currency=currency, usd_rate=usd_rate)
+
+        raw_orig = original_price if original_price else base.get("original_price", "")
+        base["original_price"] = format_to_twd(raw_orig, currency=currency if original_price else "USD", usd_rate=usd_rate) if raw_orig else ""
         base["icon"] = info.get("icon") or base.get("icon", "")
         base["url"] = f"https://play.google.com/store/apps/details?id={pkg_id}"
         base["source"] = base.get("source", "Google Play 限免特價")
@@ -72,7 +122,7 @@ def verify_and_enrich_from_play(pkg_id: str, fallback_item: dict = None) -> dict
         return None
 
 
-def scrape_new_appsales_deals() -> list:
+def scrape_new_appsales_deals(usd_rate: float) -> list:
     """使用 Playwright 抓取最新 AppSales 限免與特價清單"""
     scraped = []
     with sync_playwright() as p:
@@ -110,10 +160,12 @@ def scrape_new_appsales_deals() -> list:
                     icon_url = (img_el.get("data-src") or img_el.get("src") or "") if img_el else ""
 
                     price_el = card.select_one(".price-new, .sale-price, .price")
-                    price_str = price_el.get_text(strip=True) if price_el else ("$0" if default_free else "特價中")
+                    raw_price = price_el.get_text(strip=True) if price_el else ("NT$0" if default_free else "特價中")
+                    twd_price = "NT$0" if default_free else format_to_twd(raw_price, currency="USD", usd_rate=usd_rate)
 
                     old_el = card.select_one(".price-old, .old-price, del")
-                    old_str = old_el.get_text(strip=True) if old_el else ""
+                    raw_old = old_el.get_text(strip=True) if old_el else ""
+                    twd_old = format_to_twd(raw_old, currency="USD", usd_rate=usd_rate) if raw_old else ""
 
                     scraped.append({
                         "package_id": pkg_id,
@@ -121,8 +173,8 @@ def scrape_new_appsales_deals() -> list:
                         "developer": "",
                         "category": "應用程式",
                         "rating": 0.0,
-                        "price": "$0" if default_free else price_str,
-                        "original_price": old_str,
+                        "price": twd_price,
+                        "original_price": twd_old,
                         "is_free": default_free,
                         "source": source_label,
                         "icon": icon_url,
@@ -136,27 +188,27 @@ def scrape_new_appsales_deals() -> list:
 
 
 def main():
+    usd_rate = get_usd_to_twd_rate()
     old_deals = fetch_existing_deals()
-    raw_new_deals = scrape_new_appsales_deals()
+    raw_new_deals = scrape_new_appsales_deals(usd_rate)
     print(f"本次初步抓到新清單：{len(raw_new_deals)} 筆")
 
     merged_by_pkg = {}
 
-    # 1. 處理新抓到的清單，並補齊開發者名稱與最新評分
+    # 1. 處理新抓到的清單，補齊台灣 Play 商店台幣價格與開發者
     for item in raw_new_deals:
         pkg_id = item.get("package_id") or extract_package_id(item.get("url", ""))
         if not pkg_id or pkg_id in merged_by_pkg:
             continue
-        enriched = verify_and_enrich_from_play(pkg_id, fallback_item=item)
+        enriched = verify_and_enrich_from_play(pkg_id, usd_rate=usd_rate, fallback_item=item)
         if enriched:
             merged_by_pkg[pkg_id] = enriched
         else:
-            # 若 Play 查詢暫時超時，仍保留基本抓取資料並給預設開發者
             item["developer"] = item.get("developer") or "未知開發者"
             merged_by_pkg[pkg_id] = item
         time.sleep(0.3)
 
-    # 2. 檢查上一次的舊資料：若不在這次新清單中，重新向 Play 確認是否還在特價中
+    # 2. 複查舊清單中是否仍在特價
     print("開始複查舊清單中是否還有正在特價的 APP...")
     for old_item in old_deals:
         if len(merged_by_pkg) >= MAX_DEALS:
@@ -165,9 +217,9 @@ def main():
         if not pkg_id or pkg_id in merged_by_pkg:
             continue
 
-        verified = verify_and_enrich_from_play(pkg_id, fallback_item=old_item)
+        verified = verify_and_enrich_from_play(pkg_id, usd_rate=usd_rate, fallback_item=old_item)
         if verified:
-            print(f"  [仍在特價/保留] {verified['title']} ({verified['developer']})")
+            print(f"  [仍在特價/保留] {verified['title']} ({verified['price']})")
             merged_by_pkg[pkg_id] = verified
         time.sleep(0.3)
 
